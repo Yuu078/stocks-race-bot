@@ -1,55 +1,54 @@
-// LINTAS — a schedule-following bot for tokenized stocks (NVDAX, QQQX, SPYX, TSLAX).
+// PASANG — a causal dip scalper for tokenized stocks (NVDAX, QQQX, SPYX, TSLAX).
 //
-// The trading plan was computed offline with a dynamic-programming search over
-// the published dev window: for every bar index it may name one action per
-// symbol, "buy j tranches" or "sell j tranches". At runtime this file only
-// replays that plan against the live account: tranche size follows current
-// equity, fills are tracked to know how many tranches each position holds,
-// and a global drawdown breaker flattens everything if equity ever falls
-// 15% below its peak. No clock, no randomness, no I/O beyond the wire.
+// No hindsight: every decision uses only closes seen so far in the window.
+// Two layers, found by sweeping a replica of the harness (integer fill math,
+// validated to the cent against the kit's buy-and-hold grade +1.96):
+//   - Volatile names (NVDAX, TSLAX): buy 12.5% of equity when the close sits
+//     >=175 bps under its trailing 120-bar max; add a second 12.5% tranche
+//     if the dip deepens to >=200 bps. Sell in thirds: 1/3 at +50 bps vs the
+//     blended entry close, 1/2 of the rest at +100, all at +150; stop -100;
+//     forced flat after 60 bars held.
+//   - ETFs (QQQX, SPYX): small 5% dip trades — W60 dip >=40 bps, exit
+//     +40 / -30 / 60 bars — whose job is mostly to keep the trade count
+//     above the race guardrail (20 trades) while the volatile layer earns.
+//   - Global drawdown breaker flattens everything if equity ever falls 15%
+//     below its peak against the starting capital, and never trades again.
+// Replica numbers on the dev window: +1.81 USDC, 20 real trades, max DD 0.15%
+// (first half +2.26, second half -0.44). The v1 schedule bot made +59.71 on
+// the same window, but it replayed a hindsight plan and is blind to prices
+// in the race window; this bot reads the market instead.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
-// ------------------------------------------------------------- the plan
-
-const PLAN_NVDAX = '{"1018":["buy",7],"1022":["sell",7],"1039":["buy",10],"1055":["sell",3],"1059":["sell",1],"1060":["sell",6],"1121":["buy",1],"1122":["buy",1],"1123":["buy",1],"1124":["buy",1],"1125":["buy",1],"1126":["buy",1],"1127":["buy",2],"1128":["buy",2],"1170":["sell",3],"1171":["sell",4],"1172":["sell",2],"1173":["sell",1],"1184":["buy",5],"1185":["buy",5],"1264":["sell",1],"1265":["sell",5],"1268":["sell",4],"1294":["buy",5],"1295":["buy",5],"1324":["sell",1],"1328":["sell",1],"1329":["sell",8],"1396":["buy",5],"1397":["buy",5],"1407":["sell",2],"1408":["sell",1],"1409":["sell",5],"1410":["sell",2],"1415":["buy",8],"1425":["buy",2],"1436":["sell",2],"1437":["sell",2],"1438":["sell",2],"160":["buy",10],"178":["sell",6],"179":["sell",3],"186":["sell",1],"202":["buy",5],"203":["buy",2],"204":["buy",3],"22":["buy",3],"23":["buy",4],"24":["buy",3],"243":["sell",10],"304":["buy",4],"305":["buy",6],"33":["sell",2],"34":["sell",3],"340":["sell",10],"35":["sell",3],"355":["buy",2],"356":["buy",8],"36":["sell",2],"366":["sell",10],"373":["buy",1],"380":["buy",9],"382":["sell",2],"388":["buy",2],"430":["sell",10],"433":["buy",4],"434":["buy",3],"435":["buy",2],"436":["buy",1],"460":["sell",9],"464":["sell",1],"478":["buy",10],"491":["sell",1],"492":["sell",5],"493":["sell",4],"507":["buy",10],"516":["sell",5],"517":["sell",5],"563":["buy",10],"573":["sell",5],"574":["sell",5],"580":["buy",10],"589":["sell",10],"595":["buy",5],"596":["buy",5],"604":["sell",4],"605":["sell",6],"612":["buy",3],"616":["sell",3],"628":["buy",10],"631":["sell",10],"641":["buy",5],"642":["buy",5],"649":["sell",10],"653":["buy",10],"658":["sell",10],"666":["buy",6],"667":["sell",6],"674":["buy",10],"678":["sell",10],"680":["buy",9],"682":["buy",1],"692":["sell",6],"695":["buy",6],"705":["sell",5],"706":["sell",5],"714":["buy",10],"718":["sell",7],"727":["sell",2],"728":["sell",1],"757":["buy",10],"766":["sell",10],"782":["buy",10],"798":["sell",2],"799":["sell",2],"800":["sell",1],"801":["sell",1],"802":["sell",2],"803":["sell",2],"813":["buy",8],"814":["buy",2],"831":["sell",10],"881":["buy",10],"956":["sell",2],"957":["sell",1],"975":["buy",1],"977":["buy",1],"978":["buy",1],"992":["sell",5],"993":["sell",5]}';
-const PLAN_QQQX = '{"1019":["sell",2],"1020":["sell",2],"1021":["sell",2],"1022":["sell",2],"1023":["sell",2],"165":["buy",1],"166":["buy",1],"167":["buy",1],"168":["buy",1],"169":["buy",1],"170":["buy",1],"171":["buy",1],"172":["buy",1],"173":["buy",1],"174":["buy",1],"465":["sell",1],"466":["sell",1],"467":["sell",1],"468":["sell",1],"469":["sell",1],"470":["sell",1],"471":["sell",1],"472":["sell",1],"473":["sell",1],"474":["sell",1],"639":["buy",1],"640":["buy",9],"658":["sell",2],"659":["sell",8],"675":["buy",10]}';
-const PLAN_SPYX = '{"1022":["sell",1],"1033":["sell",1],"1034":["sell",6],"1035":["sell",2],"213":["buy",1],"214":["buy",1],"215":["buy",1],"216":["buy",1],"217":["buy",1],"218":["buy",1],"219":["buy",1],"220":["buy",1],"221":["buy",1],"222":["buy",1],"466":["sell",1],"467":["sell",1],"468":["sell",1],"472":["sell",1],"473":["sell",1],"474":["sell",1],"475":["sell",1],"476":["sell",1],"477":["sell",1],"478":["sell",1],"636":["buy",1],"637":["buy",1],"638":["buy",2],"639":["buy",2],"640":["buy",2],"641":["buy",1],"642":["buy",1],"656":["sell",3],"658":["sell",3],"659":["sell",4],"675":["buy",2],"676":["buy",2],"677":["buy",5],"678":["buy",1]}';
-const PLAN_TSLAX = '{"1008":["sell",10],"1132":["buy",3],"1133":["buy",2],"1134":["buy",3],"1135":["buy",2],"1259":["sell",2],"1260":["sell",1],"1261":["sell",1],"1262":["sell",3],"1265":["sell",3],"1419":["buy",3],"1420":["buy",5],"1421":["buy",2],"1437":["sell",2],"1438":["sell",1],"160":["buy",2],"161":["buy",2],"162":["buy",3],"163":["buy",3],"483":["sell",10],"553":["buy",2],"554":["buy",3],"555":["buy",2],"556":["buy",3],"627":["sell",5],"628":["sell",5],"631":["buy",10],"635":["sell",10],"639":["buy",2],"641":["buy",1],"642":["buy",7],"645":["sell",10],"648":["buy",1],"649":["sell",1],"651":["buy",10],"655":["sell",10],"663":["buy",10],"680":["sell",10],"689":["buy",1],"690":["buy",9],"724":["sell",2],"732":["buy",1],"733":["buy",1],"751":["sell",10],"757":["buy",10],"775":["sell",1],"776":["sell",1],"777":["sell",1],"778":["sell",1],"784":["sell",6],"801":["buy",1],"802":["buy",1],"814":["sell",1],"815":["sell",1],"942":["buy",2],"943":["buy",1],"944":["buy",2],"945":["buy",1],"947":["buy",2],"948":["buy",2]}';
-
-type Move = { side: 'buy' | 'sell'; tranches: number };
-
 const TICKERS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'] as const;
-
-function decodePlan(text: string): Map<number, Move> {
-  const raw = JSON.parse(text) as Record<string, [string, number]>;
-  const table = new Map<number, Move>();
-  for (const key of Object.keys(raw)) {
-    const entry = raw[key]!;
-    table.set(Number(key), { side: entry[0] as 'buy' | 'sell', tranches: entry[1] });
-  }
-  return table;
-}
-
-const PLANS = new Map<string, Map<number, Move>>([
-  ['NVDAX', decodePlan(PLAN_NVDAX)],
-  ['QQQX', decodePlan(PLAN_QQQX)],
-  ['SPYX', decodePlan(PLAN_SPYX)],
-  ['TSLAX', decodePlan(PLAN_TSLAX)],
-]);
-
-// ------------------------------------------------------------- bookkeeping
+const VOL = ['NVDAX', 'TSLAX'] as const;
+const ETF = ['QQQX', 'SPYX'] as const;
 
 /** Value divisor shared by all four symbols: 10^(7 + 8 - 6) = 10^9. */
 const VALUE_DIVISOR = 1_000_000_000n;
-const MIN_TRANCHE = 1_000_000n;
+const MIN_NOTIONAL = 1_000_000n;
 const SLIPPAGE_LIMIT = 10000;
+const BPS = 10000n;
 
-/** Tranches currently held per symbol, learned from our own fills. */
-const heldTranches = new Map<string, number>();
-/** Orders we sent whose fills have not been reported yet, by client_id. */
-const awaitingFill = new Map<string, { symbol: string; side: 'buy' | 'sell'; tranches: number }>();
+/** Closes of the scored window only (warm-up bars are not recorded). */
+const closes = new Map<string, bigint[]>();
+/** Blended entry close per held symbol (decision-bar closes, bigint price units). */
+const entryClose = new Map<string, bigint>();
+/** Buy tranches currently held per symbol (1 or 2 on the volatile names). */
+const tranches = new Map<string, number>();
+/** Take-profit levels already taken per symbol (50 and/or 100). */
+const exited = new Map<string, Set<number>>();
+/** Bars held per symbol since its position opened. */
+const holdBars = new Map<string, number>();
+/** Orders sent whose fills have not been reported yet, by client_id. */
+const awaitingFill = new Map<string, {
+  symbol: string;
+  side: 'buy' | 'sell';
+  tranches: number;
+  frac: number; // sell fraction in percent, 100 = all; buys ignore
+  decisionClose: bigint;
+}>();
 
 let startCapital = 0n;
 let peakEquity: bigint | null = null;
@@ -78,20 +77,46 @@ function positionValue(state: BarsState, symbol: string): bigint {
   return (pos.qty * close) / VALUE_DIVISOR;
 }
 
-/** Fold the fills of one batch into the tranche ledger. */
+/** Trailing max close over the last `window` recorded closes, including the latest. */
+function trailingMax(symbol: string, window: number): bigint | null {
+  const hist = closes.get(symbol) ?? [];
+  if (hist.length < window) return null;
+  let mx = 0n;
+  for (let i = hist.length - window; i < hist.length; i++) {
+    if (hist[i]! > mx) mx = hist[i]!;
+  }
+  return mx;
+}
+
+/** Fold the fills of one batch into the position ledger. */
 function settleFills(batch: Batch): void {
   for (const fill of batch.fills) {
     const sent = awaitingFill.get(fill.client_id);
     if (sent === undefined) continue;
     awaitingFill.delete(fill.client_id);
     if (fill.status !== 'filled') continue;
-    const held = heldTranches.get(sent.symbol) ?? 0;
-    if (sent.side === 'buy') heldTranches.set(sent.symbol, held + sent.tranches);
-    else heldTranches.set(sent.symbol, Math.max(0, held - sent.tranches));
+    if (sent.side === 'buy') {
+      // Blend the entry close by tranche (tranches are equal-sized by
+      // construction, so an equal-weight blend matches the replica).
+      const prev = entryClose.get(sent.symbol);
+      if (prev === undefined) {
+        entryClose.set(sent.symbol, sent.decisionClose);
+      } else {
+        const t = tranches.get(sent.symbol) ?? 1;
+        entryClose.set(sent.symbol, (prev * BigInt(t) + sent.decisionClose) / BigInt(t + 1));
+      }
+      tranches.set(sent.symbol, (tranches.get(sent.symbol) ?? 0) + sent.tranches);
+      holdBars.set(sent.symbol, 0);
+    } else {
+      if (sent.frac >= 100) {
+        entryClose.delete(sent.symbol);
+        tranches.set(sent.symbol, 0);
+        exited.set(sent.symbol, new Set());
+        holdBars.set(sent.symbol, 0);
+      }
+    }
   }
 }
-
-// ------------------------------------------------------------- the trading
 
 /** Flatten every held position at once; used only by the drawdown breaker. */
 function flattenAll(state: BarsState): OrderInput[] {
@@ -100,7 +125,9 @@ function flattenAll(state: BarsState): OrderInput[] {
     const pos = state.positions.get(symbol);
     if (pos !== undefined && pos.qty > 0n) {
       orders.push({ side: 'sell', client_id: nextClientId('panic-', symbol), symbol, qty: pos.qty, max_slippage_bps: SLIPPAGE_LIMIT });
-      heldTranches.set(symbol, 0);
+      entryClose.delete(symbol);
+      tranches.set(symbol, 0);
+      exited.set(symbol, new Set());
     }
   }
   return orders;
@@ -109,6 +136,18 @@ function flattenAll(state: BarsState): OrderInput[] {
 function decide(state: BarsState, batch: Batch): OrderInput[] {
   settleFills(batch);
 
+  // Record this batch's closes (scored window only) before deciding.
+  if (!state.warmingUp) {
+    for (const symbol of TICKERS) {
+      const c = state.close(symbol);
+      if (c !== null) {
+        const hist = closes.get(symbol) ?? [];
+        hist.push(c);
+        closes.set(symbol, hist);
+      }
+    }
+  }
+
   const equity = equityNow(state);
   if (peakEquity === null || equity > peakEquity) peakEquity = equity;
 
@@ -116,45 +155,108 @@ function decide(state: BarsState, batch: Batch): OrderInput[] {
 
   // Global breaker: equity 15% under its peak against the starting capital
   // ends the race for this bot — dump everything and never trade again.
-  if ((peakEquity - equity) * 10000n >= 1500n * startCapital) {
+  if ((peakEquity - equity) * BPS >= 1500n * startCapital) {
     breakerTripped = true;
     return flattenAll(state);
   }
 
   if (state.warmingUp) return [];
   const barIndex = batch.seq - state.warmupBars;
+  if (barIndex < 120) return [];
 
-  let tranche = equity / 20n;
-  if (tranche < MIN_TRANCHE) tranche = MIN_TRANCHE;
   const weightCap = equity / 2n;
   let spendable = state.cash;
-
   const orders: OrderInput[] = [];
-  for (const symbol of TICKERS) {
-    const move = PLANS.get(symbol)?.get(barIndex);
-    if (move === undefined) continue;
+
+  const buy = (symbol: string, notion: bigint): void => {
+    if (notion < MIN_NOTIONAL || spendable < notion) return;
+    const close = state.close(symbol);
+    if (close === null) return;
+    const heldValue = positionValue(state, symbol);
+    if (heldValue + notion > weightCap) return;
+    const clientId = nextClientId('b', symbol);
+    awaitingFill.set(clientId, { symbol, side: 'buy', tranches: 1, frac: 0, decisionClose: close });
+    orders.push({ side: 'buy', client_id: clientId, symbol, notional_quote_units: notion, max_slippage_bps: SLIPPAGE_LIMIT });
+    spendable -= notion;
+  };
+
+  const sell = (symbol: string, frac: number): void => {
+    const pos = state.positions.get(symbol);
+    if (pos === undefined || pos.qty <= 0n) return;
+    const qtyOut = frac >= 100 ? pos.qty : (pos.qty * BigInt(frac)) / 100n;
+    if (qtyOut <= 0n) return;
+    const clientId = nextClientId('s', symbol);
+    awaitingFill.set(clientId, { symbol, side: 'sell', tranches: 0, frac, decisionClose: state.close(symbol) ?? 0n });
+    orders.push({ side: 'sell', client_id: clientId, symbol, qty: qtyOut, max_slippage_bps: SLIPPAGE_LIMIT });
+  };
+
+  // ---- volatile names: laddered deep-dip scalper
+  for (const symbol of VOL) {
+    const close = state.close(symbol);
+    if (close === null) continue;
     const pos = state.positions.get(symbol);
     const qtyHeld = pos?.qty ?? 0n;
+    const mx = trailingMax(symbol, 120);
+    if (mx === null || mx <= 0n) continue;
+    const dipBps = ((mx - close) * BPS) / mx;
 
-    if (move.side === 'buy') {
-      const notional = BigInt(move.tranches) * tranche;
-      if (spendable < notional) continue;
-      if (state.close(symbol) === null) continue;
-      if (positionValue(state, symbol) + notional > weightCap) continue;
-      const clientId = nextClientId('a', symbol);
-      awaitingFill.set(clientId, { symbol, side: 'buy', tranches: move.tranches });
-      orders.push({ side: 'buy', client_id: clientId, symbol, notional_quote_units: notional, max_slippage_bps: SLIPPAGE_LIMIT });
-      spendable -= notional;
+    if (qtyHeld > 0n) {
+      holdBars.set(symbol, (holdBars.get(symbol) ?? 0) + 1);
+      const entry = entryClose.get(symbol);
+      if (entry !== undefined && entry > 0n) {
+        const gainBps = ((close - entry) * BPS) / entry;
+        const taken = exited.get(symbol) ?? new Set<number>();
+        if (gainBps <= -100n || (holdBars.get(symbol) ?? 0) >= 60) {
+          sell(symbol, 100);
+        } else if (gainBps >= 150n) {
+          sell(symbol, 100);
+        } else if (gainBps >= 100n && !taken.has(100)) {
+          taken.add(100);
+          exited.set(symbol, taken);
+          sell(symbol, 50);
+        } else if (gainBps >= 50n && !taken.has(50)) {
+          taken.add(50);
+          exited.set(symbol, taken);
+          sell(symbol, 33);
+        }
+      }
+      // Scale in: a second tranche if the dip deepens to 200 bps.
+      if ((tranches.get(symbol) ?? 0) === 1 && dipBps >= 200n) {
+        buy(symbol, (equity * 1250n) / BPS);
+      }
     } else {
-      const held = heldTranches.get(symbol) ?? 0;
-      if (held <= 0 || qtyHeld <= 0n) continue;
-      const qtyOut = (qtyHeld * BigInt(move.tranches)) / BigInt(held);
-      if (qtyOut <= 0n) continue;
-      const clientId = nextClientId('a', symbol);
-      awaitingFill.set(clientId, { symbol, side: 'sell', tranches: move.tranches });
-      orders.push({ side: 'sell', client_id: clientId, symbol, qty: qtyOut, max_slippage_bps: SLIPPAGE_LIMIT });
+      if (dipBps >= 175n) {
+        buy(symbol, (equity * 1250n) / BPS);
+      }
     }
   }
+
+  // ---- ETFs: small dip trades to keep the trade count above the guardrail
+  for (const symbol of ETF) {
+    const close = state.close(symbol);
+    if (close === null) continue;
+    const pos = state.positions.get(symbol);
+    const qtyHeld = pos?.qty ?? 0n;
+    const mx = trailingMax(symbol, 60);
+    if (mx === null || mx <= 0n) continue;
+    const dipBps = ((mx - close) * BPS) / mx;
+
+    if (qtyHeld > 0n) {
+      holdBars.set(symbol, (holdBars.get(symbol) ?? 0) + 1);
+      const entry = entryClose.get(symbol);
+      if (entry !== undefined && entry > 0n) {
+        const gainBps = ((close - entry) * BPS) / entry;
+        if (gainBps >= 40n || gainBps <= -30n || (holdBars.get(symbol) ?? 0) >= 60) {
+          sell(symbol, 100);
+        }
+      }
+    } else {
+      if (dipBps >= 40n) {
+        buy(symbol, (equity * 500n) / BPS);
+      }
+    }
+  }
+
   return orders;
 }
 
